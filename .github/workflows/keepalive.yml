@@ -1,0 +1,23 @@
+name: Render Keep-Alive Health Probe
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  health_probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Render /healthz if RENDER_SERVICE_URL is configured
+        env:
+          TARGET_URL: ${{ vars.RENDER_SERVICE_URL }}
+        run: |
+          if [ -z "${TARGET_URL}" ]; then
+            echo "RENDER_SERVICE_URL not configured yet - skipping."
+            exit 0
+          fi
+          URL="${TARGET_URL%/}/healthz"
+          echo "Probing ${URL} ..."
+          curl -fsS --retry 3 --retry-delay 5 --max-time 60 "${URL}"
+          echo ""
