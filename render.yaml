@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: exocortex-monetization-v3
+    runtime: python
+    plan: free
+    buildCommand: "python3 --version"
+    startCommand: "python3 cluster_app.py"
+    healthCheckPath: /healthz
+    envVars:
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: MAX_DAILY_API_USD
+        value: "2.00"
+      - key: MAX_MONTHLY_API_USD
+        value: "20.00"
+      - key: FIXED_MONTHLY_INFRA_USD
+        value: "0.00"

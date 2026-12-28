@@ -1,0 +1,47 @@
+{
+  "ecom": {
+    "id": 1,
+    "slug": "ecom",
+    "title": "Walidator i Konwerter Feedow XML/CSV dla E-commerce (Baselinker / Allegro / Shopify)",
+    "headline": "Przestan recznie naprawiac cenniki hurtowni i feedy XML",
+    "subheadline": "Automatyczna walidacja SKU, marz, brakujacych parametrow i konwersja plikow dostawcow przez Web i REST API przed importem do sklepu.",
+    "roi_bullet_1": "Oszczednosc 4-12 godzin tygodniowo recznej obrobki plikow CSV/XML",
+    "roi_bullet_2": "Zero blednych cen i odrzuconych ofert na Allegro/Baselinker",
+    "roi_bullet_3": "Gotowe wdrozenie w 15 minut bez zatrudniania programisty",
+    "preorder_price_pln": 99,
+    "regular_price_pln": 199,
+    "checkout_primary_env": "CHECKOUT_ECOM_PRIMARY",
+    "checkout_backup_env": "CHECKOUT_ECOM_BACKUP",
+    "placeholder_pain": "Np. 4 hurtownie wysylaja rozne XML, codziennie 1.5h recznego poprawiania przed importem do Baselinkera"
+  },
+  "devops": {
+    "id": 2,
+    "slug": "devops",
+    "title": "CI/CD Artifact & Schema Compliance Gate (REST API + CLI)",
+    "headline": "Blokuj uszkodzone artefakty, schematy i konfiguracje zanim trafia na produkcje",
+    "subheadline": "Deterministyczny walidator REST API + CLI wpinany w GitHub Actions i GitLab CI w 3 minuty. Zero falszywych alarmow, pelny raport JSON/SARIF.",
+    "roi_bullet_1": "Eliminacja regresji kosztujacych 2-6h pracy inzyniera na incydent",
+    "roi_bullet_2": "Twarda gwarancja SLA i brak wycieku kodu poza proces walidacji",
+    "roi_bullet_3": "Jedna linia w pipeline CI/CD (exit code 0/1)",
+    "preorder_price_pln": 119,
+    "regular_price_pln": 249,
+    "checkout_primary_env": "CHECKOUT_DEVOPS_PRIMARY",
+    "checkout_backup_env": "CHECKOUT_DEVOPS_BACKUP",
+    "placeholder_pain": "Np. brak twardej walidacji kontraktow OpenAPI/artefaktow w PR przed mergem na main"
+  },
+  "audyt": {
+    "id": 3,
+    "slug": "audyt",
+    "title": "Silnik Raportow Audytowych White-Label PDF/HTML dla Agencji i Konsultantow",
+    "headline": "Generuj gotowe raporty dla klientow w 30 sekund zamiast 4 godzin",
+    "subheadline": "Wgrywasz surowe eksporty CSV/JSON (SEO, Ads, analityka, audyt IT) i odbierasz spojny, bezbledny raport PDF/HTML z Twoim logo.",
+    "roi_bullet_1": "Zwrot kosztu abonamentu juz po pierwszym raporcie miesiecznym",
+    "roi_bullet_2": "Atomowy sklad bez rozjechanych tabel i polskich znakow",
+    "roi_bullet_3": "Powtarzalny standard premium dla kazdego klienta agencji",
+    "preorder_price_pln": 149,
+    "regular_price_pln": 299,
+    "checkout_primary_env": "CHECKOUT_AUDYT_PRIMARY",
+    "checkout_backup_env": "CHECKOUT_AUDYT_BACKUP",
+    "placeholder_pain": "Np. 12 klientow miesiecznie x 3h recznego skladania danych do PDF"
+  }
+}
