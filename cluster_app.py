@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Exocortex Monetization Cluster v3.1 (Production Runtime - Pure Python 3 stdlib).
-Zmiany v3.1:
-  - Normalizacja wartosci env (usuwanie spacji, cudzyslowow, prefixow URL, fallback na GH_BACKUP_*).
-  - 3-krotny retry weryfikacji prywatnego skarbca przy starcie + endpoint POST /admin/reverify-vault.
-  - Bezpieczna diagnostyka vault_diag w /admin/export (bez ujawniania wartosci tokena).
+Exocortex Monetization Cluster v3.2 (Production Runtime - Pure Python 3 stdlib).
+Zmiany v3.2:
+  - Natywny odczyt konfiguracji z obu zrodel Render: Environment Variables ORAZ Secret Files
+    (/etc/secrets/<nazwa> oraz <APP_ROOT>/<nazwa>) w formacie surowej wartosci lub KLUCZ=WARTOSC.
+  - 3-krotny retry weryfikacji prywatnego skarbca + bezpieczna diagnostyka vault_diag.
 """
 import base64
 import collections
@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 APP_ROOT = Path(__file__).resolve().parent
+SECRETS_DIR = Path(os.environ.get("SECRETS_DIR", "/etc/secrets"))
 DATA_DIR = Path(os.environ.get("DATA_DIR", str(APP_ROOT / "runtime_data")))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -35,28 +36,107 @@ DB_PATH = DATA_DIR / "monetization_cluster.db"
 NICHES_PATH = APP_ROOT / "niches_config.json"
 
 SERVICE_ID = "exocortex_monetization_cluster_v3"
-BUILD_REV = "v3.1"
+BUILD_REV = "v3.2"
+
+KNOWN_SECRET_KEYS = {
+    "ADMIN_TOKEN",
+    "GH_VAULT_REPO",
+    "GH_BACKUP_REPO",
+    "GH_VAULT_TOKEN",
+    "GH_BACKUP_TOKEN",
+    "ALERT_WEBHOOK_URL",
+    "LEMON_WEBHOOK_SECRET",
+    "PADDLE_WEBHOOK_SECRET",
+    "STRIPE_WEBHOOK_SECRET",
+    "CHECKOUT_ECOM_PRIMARY",
+    "CHECKOUT_ECOM_BACKUP",
+    "CHECKOUT_DEVOPS_PRIMARY",
+    "CHECKOUT_DEVOPS_BACKUP",
+    "CHECKOUT_AUDYT_PRIMARY",
+    "CHECKOUT_AUDYT_BACKUP",
+}
 
 
-def clean_env_val(raw: str) -> str:
+def clean_val(raw: str) -> str:
     val = raw.strip()
     if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
         val = val[1:-1].strip()
     return val.replace("\r", "").replace("\n", "").strip()
 
 
-def read_env_any(names: List[str], default: str = "") -> Tuple[str, str]:
-    normalized = {k.strip().upper(): v for k, v in os.environ.items()}
+def load_render_secret_files() -> Tuple[Dict[str, str], List[str]]:
+    """Odczytuje pliki z /etc/secrets oraz APP_ROOT (Render Secret Files)."""
+    loaded: Dict[str, str] = {}
+    detected_files: List[str] = []
+
+    for base_dir in (SECRETS_DIR, APP_ROOT):
+        if not base_dir.exists() or not base_dir.is_dir():
+            continue
+        try:
+            entries = sorted(base_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+
+        for p in entries:
+            if not p.is_file():
+                continue
+            fname = p.name.strip()
+            uname = fname.upper()
+            is_etc = base_dir == SECRETS_DIR
+            if not is_etc and uname not in KNOWN_SECRET_KEYS and not fname.endswith(".env"):
+                continue
+
+            if is_etc:
+                detected_files.append(fname)
+
+            try:
+                raw_text = p.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if not raw_text:
+                continue
+
+            # 1) Plik nazwany dokladnie jak klucz (np. /etc/secrets/GH_VAULT_TOKEN)
+            if uname in KNOWN_SECRET_KEYS:
+                val = clean_val(raw_text)
+                if "=" in val and val.split("=", 1)[0].strip().upper() == uname:
+                    val = clean_val(val.split("=", 1)[1])
+                if val and uname not in loaded:
+                    loaded[uname] = val
+
+            # 2) Plik wieloliniowy lub z liniami KLUCZ=WARTOSC (np. .env)
+            for line in raw_text.splitlines():
+                sline = line.strip()
+                if not sline or sline.startswith("#") or "=" not in sline:
+                    continue
+                k, v = sline.split("=", 1)
+                ku = k.strip().upper()
+                vc = clean_val(v)
+                if ku in KNOWN_SECRET_KEYS and vc and ku not in loaded:
+                    loaded[ku] = vc
+
+    return loaded, detected_files
+
+
+SECRET_FILE_VALUES, SECRET_FILES_DETECTED = load_render_secret_files()
+
+
+def read_cfg_any(names: List[str], default: str = "") -> Tuple[str, str, str]:
+    """Zwraca (wartosc, dopasowany_klucz, zrodlo: ENV|SECRET_FILE|DEFAULT)."""
+    norm_env = {k.strip().upper(): v for k, v in os.environ.items()}
     for name in names:
-        v = normalized.get(name.upper(), "")
-        cleaned = clean_env_val(v)
-        if cleaned:
-            return cleaned, name
-    return default, ""
+        v = clean_val(norm_env.get(name.upper(), ""))
+        if v:
+            return v, name, "ENV"
+    for name in names:
+        v = clean_val(SECRET_FILE_VALUES.get(name.upper(), ""))
+        if v:
+            return v, name, "SECRET_FILE"
+    return default, "", "DEFAULT"
 
 
 def normalize_repo_slug(raw_repo: str) -> str:
-    val = clean_env_val(raw_repo)
+    val = clean_val(raw_repo)
     for prefix in ("https://github.com/", "http://github.com/", "github.com/"):
         if val.lower().startswith(prefix):
             val = val[len(prefix):]
@@ -66,25 +146,25 @@ def normalize_repo_slug(raw_repo: str) -> str:
     return val.strip("/")
 
 
-HOST = clean_env_val(os.environ.get("HOST", "0.0.0.0")) or "0.0.0.0"
-PORT = int(clean_env_val(os.environ.get("PORT", "8090")) or "8090")
-ADMIN_TOKEN, _ = read_env_any(["ADMIN_TOKEN"])
+HOST = clean_val(os.environ.get("HOST", "0.0.0.0")) or "0.0.0.0"
+PORT = int(clean_val(os.environ.get("PORT", "8090")) or "8090")
+ADMIN_TOKEN, _, _ = read_cfg_any(["ADMIN_TOKEN"])
 if not ADMIN_TOKEN:
     ADMIN_TOKEN = secrets.token_urlsafe(24)
 
-LEMON_WEBHOOK_SECRET, _ = read_env_any(["LEMON_WEBHOOK_SECRET"])
-PADDLE_WEBHOOK_SECRET, _ = read_env_any(["PADDLE_WEBHOOK_SECRET"])
-STRIPE_WEBHOOK_SECRET, _ = read_env_any(["STRIPE_WEBHOOK_SECRET"])
+LEMON_WEBHOOK_SECRET, _, _ = read_cfg_any(["LEMON_WEBHOOK_SECRET"])
+PADDLE_WEBHOOK_SECRET, _, _ = read_cfg_any(["PADDLE_WEBHOOK_SECRET"])
+STRIPE_WEBHOOK_SECRET, _, _ = read_cfg_any(["STRIPE_WEBHOOK_SECRET"])
 
-_raw_vault_repo, GH_VAULT_REPO_KEY = read_env_any(["GH_VAULT_REPO", "GH_BACKUP_REPO"])
+_raw_vault_repo, GH_VAULT_REPO_KEY, GH_VAULT_REPO_SRC = read_cfg_any(["GH_VAULT_REPO", "GH_BACKUP_REPO"])
 GH_VAULT_REPO = normalize_repo_slug(_raw_vault_repo)
-GH_VAULT_TOKEN, GH_VAULT_TOKEN_KEY = read_env_any(["GH_VAULT_TOKEN", "GH_BACKUP_TOKEN"])
-ALERT_WEBHOOK_URL, _ = read_env_any(["ALERT_WEBHOOK_URL"])
+GH_VAULT_TOKEN, GH_VAULT_TOKEN_KEY, GH_VAULT_TOKEN_SRC = read_cfg_any(["GH_VAULT_TOKEN", "GH_BACKUP_TOKEN"])
+ALERT_WEBHOOK_URL, _, ALERT_WEBHOOK_SRC = read_cfg_any(["ALERT_WEBHOOK_URL"])
 
-MAX_DAILY_API_USD = float(clean_env_val(os.environ.get("MAX_DAILY_API_USD", "2.00")) or "2.00")
-MAX_MONTHLY_API_USD = float(clean_env_val(os.environ.get("MAX_MONTHLY_API_USD", "20.00")) or "20.00")
-FIXED_MONTHLY_INFRA_USD = float(clean_env_val(os.environ.get("FIXED_MONTHLY_INFRA_USD", "0.00")) or "0.00")
-RATE_LIMIT_POST_PER_MIN = int(clean_env_val(os.environ.get("RATE_LIMIT_POST_PER_MIN", "15")) or "15")
+MAX_DAILY_API_USD = float(clean_val(os.environ.get("MAX_DAILY_API_USD", "2.00")) or "2.00")
+MAX_MONTHLY_API_USD = float(clean_val(os.environ.get("MAX_MONTHLY_API_USD", "20.00")) or "20.00")
+FIXED_MONTHLY_INFRA_USD = float(clean_val(os.environ.get("FIXED_MONTHLY_INFRA_USD", "0.00")) or "0.00")
+RATE_LIMIT_POST_PER_MIN = int(clean_val(os.environ.get("RATE_LIMIT_POST_PER_MIN", "15")) or "15")
 
 WRITE_LOCK = threading.Lock()
 RATE_LOCK = threading.Lock()
@@ -237,10 +317,6 @@ def check_rate_limit(ip: str) -> bool:
 
 
 def get_vault_diag() -> Dict[str, Any]:
-    relevant_keys = sorted(
-        k for k in os.environ.keys()
-        if any(tag in k.upper() for tag in ("VAULT", "GH_", "BACKUP", "ALERT", "CHECKOUT", "WEBHOOK"))
-    )
     tok_prefix = GH_VAULT_TOKEN[:11] if len(GH_VAULT_TOKEN) >= 11 else ("SET_SHORT" if GH_VAULT_TOKEN else "")
     return {
         "build_rev": BUILD_REV,
@@ -248,14 +324,17 @@ def get_vault_diag() -> Dict[str, Any]:
         "vault_last_status": VAULT_LAST_STATUS,
         "vault_last_error": VAULT_LAST_ERROR,
         "vault_last_check_utc": VAULT_LAST_CHECK_UTC,
+        "repo_source": GH_VAULT_REPO_SRC,
         "repo_key_matched": GH_VAULT_REPO_KEY,
         "repo_value_normalized": GH_VAULT_REPO,
+        "token_source": GH_VAULT_TOKEN_SRC,
         "token_key_matched": GH_VAULT_TOKEN_KEY,
         "token_present": bool(GH_VAULT_TOKEN),
         "token_length": len(GH_VAULT_TOKEN),
         "token_prefix": tok_prefix,
+        "alert_webhook_source": ALERT_WEBHOOK_SRC,
         "alert_webhook_present": bool(ALERT_WEBHOOK_URL),
-        "matching_env_keys": relevant_keys,
+        "secret_files_detected": SECRET_FILES_DETECTED,
     }
 
 
@@ -265,18 +344,18 @@ def verify_vault_is_private(retries: int = 3) -> bool:
 
     if not GH_VAULT_REPO and not GH_VAULT_TOKEN:
         VAULT_VERIFIED_PRIVATE = False
-        VAULT_LAST_STATUS = "MISSING_BOTH_ENV"
-        VAULT_LAST_ERROR = "Brak GH_VAULT_REPO i GH_VAULT_TOKEN w os.environ"
+        VAULT_LAST_STATUS = "MISSING_BOTH"
+        VAULT_LAST_ERROR = "Brak GH_VAULT_REPO i GH_VAULT_TOKEN w ENV oraz /etc/secrets"
         return False
     if not GH_VAULT_REPO:
         VAULT_VERIFIED_PRIVATE = False
-        VAULT_LAST_STATUS = "MISSING_REPO_ENV"
-        VAULT_LAST_ERROR = "Brak GH_VAULT_REPO w os.environ"
+        VAULT_LAST_STATUS = "MISSING_REPO"
+        VAULT_LAST_ERROR = "Brak GH_VAULT_REPO w ENV oraz /etc/secrets"
         return False
     if not GH_VAULT_TOKEN:
         VAULT_VERIFIED_PRIVATE = False
-        VAULT_LAST_STATUS = "MISSING_TOKEN_ENV"
-        VAULT_LAST_ERROR = "Brak GH_VAULT_TOKEN w os.environ"
+        VAULT_LAST_STATUS = "MISSING_TOKEN"
+        VAULT_LAST_ERROR = "Brak GH_VAULT_TOKEN w ENV oraz /etc/secrets"
         return False
 
     url = f"https://api.github.com/repos/{GH_VAULT_REPO}"
@@ -303,7 +382,9 @@ def verify_vault_is_private(retries: int = 3) -> bool:
                 VAULT_VERIFIED_PRIVATE = True
                 VAULT_LAST_STATUS = "VERIFIED_PRIVATE_OK"
                 VAULT_LAST_ERROR = ""
-                sys.stdout.write(f"[VAULT] Zweryfikowano PRYWATNE repozytorium: {GH_VAULT_REPO} (proba {attempt})\n")
+                sys.stdout.write(
+                    f"[VAULT] OK -> {GH_VAULT_REPO} (src={GH_VAULT_REPO_SRC}/{GH_VAULT_TOKEN_SRC}, proba {attempt})\n"
+                )
                 sys.stdout.flush()
                 return True
             else:
@@ -600,8 +681,8 @@ def get_funnel_stats() -> Dict[str, Any]:
 
 
 def resolve_checkout_url(niche: Dict[str, Any]) -> Tuple[str, str]:
-    primary, _ = read_env_any([niche["checkout_primary_env"]])
-    backup, _ = read_env_any([niche["checkout_backup_env"]])
+    primary, _, _ = read_cfg_any([niche["checkout_primary_env"]])
+    backup, _, _ = read_cfg_any([niche["checkout_backup_env"]])
     if primary:
         return primary, "PRIMARY_MOR"
     if backup:
@@ -746,7 +827,7 @@ def verify_paddle_signature(raw_body: bytes, sig_header: str, tolerance_sec: int
 
 
 def render_niche_page(niche: Dict[str, Any], utm: Dict[str, str], flash_msg: str = "") -> bytes:
-    checkout_url, _checkout_mode = resolve_checkout_url(niche)
+    checkout_url, _ = resolve_checkout_url(niche)
     slug = html.escape(niche["slug"])
     if checkout_url:
         q_str = urllib.parse.urlencode({k: v for k, v in utm.items() if v})
@@ -966,7 +1047,7 @@ class ClusterHandler(BaseHTTPRequestHandler):
             if slug not in niches:
                 self._send(404, b"Unknown niche", "text/plain; charset=utf-8")
                 return
-            target, _mode = resolve_checkout_url(niches[slug])
+            target, _ = resolve_checkout_url(niches[slug])
             if not target:
                 self._send(302, b"", "text/plain", extra_headers={"Location": f"/n/{slug}"})
                 return
