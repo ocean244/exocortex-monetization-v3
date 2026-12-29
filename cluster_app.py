@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
 """
-Exocortex Monetization Cluster v3.0 (Production Runtime - Pure Python 3 stdlib).
-Funkcje krytyczne:
-  1. Dedykowane strony docelowe per ICP (/n/ecom, /n/devops, /n/audyt) + UTM/REF attribution.
-  2. Dual-MoR Checkout Failover (/go/<slug>) z automatycznym przelaczaniem na zapasowy kanal.
-  3. Kryptograficzna weryfikacja webhookow HMAC-SHA256:
-       - POST /webhooks/lemonsqueezy (X-Signature)
-       - POST /webhooks/paddle       (Paddle-Signature: ts=...;h1=...)
-       - POST /webhooks/stripe       (Stripe-Signature: t=...,v1=...)
-  4. Niemutowalna ksiega przychodow (revenue_ledger) z lancuchem hashy SHA-256 + idempotencja event_id.
-  5. Twardy Circuit Breaker kosztow API (6A) kontrolujacy realna marze netto w locie.
-  6. Prywatny skarbiec GitHub (weryfikacja private=True - twarda blokada RODO dla repo publicznych)
-     + pelna rehydratacja SQLite WAL przy kazdym starcie kontenera.
-  7. Anty-spam: sliding-window rate limiter per IP + honeypot.
+Exocortex Monetization Cluster v3.1 (Production Runtime - Pure Python 3 stdlib).
+Zmiany v3.1:
+  - Normalizacja wartosci env (usuwanie spacji, cudzyslowow, prefixow URL, fallback na GH_BACKUP_*).
+  - 3-krotny retry weryfikacji prywatnego skarbca przy starcie + endpoint POST /admin/reverify-vault.
+  - Bezpieczna diagnostyka vault_diag w /admin/export (bez ujawniania wartosci tokena).
 """
 import base64
 import collections
@@ -43,30 +35,65 @@ DB_PATH = DATA_DIR / "monetization_cluster.db"
 NICHES_PATH = APP_ROOT / "niches_config.json"
 
 SERVICE_ID = "exocortex_monetization_cluster_v3"
-HOST = os.environ.get("HOST", "0.0.0.0")
-PORT = int(os.environ.get("PORT", "8090"))
-ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "").strip() or secrets.token_urlsafe(24)
+BUILD_REV = "v3.1"
 
-# Sekrety webhookow (HMAC-SHA256)
-LEMON_WEBHOOK_SECRET = os.environ.get("LEMON_WEBHOOK_SECRET", "").strip()
-PADDLE_WEBHOOK_SECRET = os.environ.get("PADDLE_WEBHOOK_SECRET", "").strip()
-STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "").strip()
 
-# Prywatny skarbiec GitHub (NIGDY publiczne repo!)
-GH_VAULT_TOKEN = os.environ.get("GH_VAULT_TOKEN", "").strip()
-GH_VAULT_REPO = os.environ.get("GH_VAULT_REPO", "").strip()
-ALERT_WEBHOOK_URL = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+def clean_env_val(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+        val = val[1:-1].strip()
+    return val.replace("\r", "").replace("\n", "").strip()
 
-# Limity ryzyka finansowego (6A Circuit Breaker)
-MAX_DAILY_API_USD = float(os.environ.get("MAX_DAILY_API_USD", "2.00"))
-MAX_MONTHLY_API_USD = float(os.environ.get("MAX_MONTHLY_API_USD", "20.00"))
-FIXED_MONTHLY_INFRA_USD = float(os.environ.get("FIXED_MONTHLY_INFRA_USD", "0.00"))
-RATE_LIMIT_POST_PER_MIN = int(os.environ.get("RATE_LIMIT_POST_PER_MIN", "15"))
+
+def read_env_any(names: List[str], default: str = "") -> Tuple[str, str]:
+    normalized = {k.strip().upper(): v for k, v in os.environ.items()}
+    for name in names:
+        v = normalized.get(name.upper(), "")
+        cleaned = clean_env_val(v)
+        if cleaned:
+            return cleaned, name
+    return default, ""
+
+
+def normalize_repo_slug(raw_repo: str) -> str:
+    val = clean_env_val(raw_repo)
+    for prefix in ("https://github.com/", "http://github.com/", "github.com/"):
+        if val.lower().startswith(prefix):
+            val = val[len(prefix):]
+            break
+    if val.endswith(".git"):
+        val = val[:-4]
+    return val.strip("/")
+
+
+HOST = clean_env_val(os.environ.get("HOST", "0.0.0.0")) or "0.0.0.0"
+PORT = int(clean_env_val(os.environ.get("PORT", "8090")) or "8090")
+ADMIN_TOKEN, _ = read_env_any(["ADMIN_TOKEN"])
+if not ADMIN_TOKEN:
+    ADMIN_TOKEN = secrets.token_urlsafe(24)
+
+LEMON_WEBHOOK_SECRET, _ = read_env_any(["LEMON_WEBHOOK_SECRET"])
+PADDLE_WEBHOOK_SECRET, _ = read_env_any(["PADDLE_WEBHOOK_SECRET"])
+STRIPE_WEBHOOK_SECRET, _ = read_env_any(["STRIPE_WEBHOOK_SECRET"])
+
+_raw_vault_repo, GH_VAULT_REPO_KEY = read_env_any(["GH_VAULT_REPO", "GH_BACKUP_REPO"])
+GH_VAULT_REPO = normalize_repo_slug(_raw_vault_repo)
+GH_VAULT_TOKEN, GH_VAULT_TOKEN_KEY = read_env_any(["GH_VAULT_TOKEN", "GH_BACKUP_TOKEN"])
+ALERT_WEBHOOK_URL, _ = read_env_any(["ALERT_WEBHOOK_URL"])
+
+MAX_DAILY_API_USD = float(clean_env_val(os.environ.get("MAX_DAILY_API_USD", "2.00")) or "2.00")
+MAX_MONTHLY_API_USD = float(clean_env_val(os.environ.get("MAX_MONTHLY_API_USD", "20.00")) or "20.00")
+FIXED_MONTHLY_INFRA_USD = float(clean_env_val(os.environ.get("FIXED_MONTHLY_INFRA_USD", "0.00")) or "0.00")
+RATE_LIMIT_POST_PER_MIN = int(clean_env_val(os.environ.get("RATE_LIMIT_POST_PER_MIN", "15")) or "15")
 
 WRITE_LOCK = threading.Lock()
 RATE_LOCK = threading.Lock()
 RATE_BUCKETS: Dict[str, collections.deque] = {}
+
 VAULT_VERIFIED_PRIVATE = False
+VAULT_LAST_STATUS = "NOT_CHECKED"
+VAULT_LAST_ERROR = ""
+VAULT_LAST_CHECK_UTC = ""
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
@@ -209,36 +236,104 @@ def check_rate_limit(ip: str) -> bool:
         return True
 
 
-def verify_vault_is_private() -> bool:
-    global VAULT_VERIFIED_PRIVATE
-    if not (GH_VAULT_TOKEN and GH_VAULT_REPO):
+def get_vault_diag() -> Dict[str, Any]:
+    relevant_keys = sorted(
+        k for k in os.environ.keys()
+        if any(tag in k.upper() for tag in ("VAULT", "GH_", "BACKUP", "ALERT", "CHECKOUT", "WEBHOOK"))
+    )
+    tok_prefix = GH_VAULT_TOKEN[:11] if len(GH_VAULT_TOKEN) >= 11 else ("SET_SHORT" if GH_VAULT_TOKEN else "")
+    return {
+        "build_rev": BUILD_REV,
+        "vault_private_active": VAULT_VERIFIED_PRIVATE,
+        "vault_last_status": VAULT_LAST_STATUS,
+        "vault_last_error": VAULT_LAST_ERROR,
+        "vault_last_check_utc": VAULT_LAST_CHECK_UTC,
+        "repo_key_matched": GH_VAULT_REPO_KEY,
+        "repo_value_normalized": GH_VAULT_REPO,
+        "token_key_matched": GH_VAULT_TOKEN_KEY,
+        "token_present": bool(GH_VAULT_TOKEN),
+        "token_length": len(GH_VAULT_TOKEN),
+        "token_prefix": tok_prefix,
+        "alert_webhook_present": bool(ALERT_WEBHOOK_URL),
+        "matching_env_keys": relevant_keys,
+    }
+
+
+def verify_vault_is_private(retries: int = 3) -> bool:
+    global VAULT_VERIFIED_PRIVATE, VAULT_LAST_STATUS, VAULT_LAST_ERROR, VAULT_LAST_CHECK_UTC
+    VAULT_LAST_CHECK_UTC = utc_now()
+
+    if not GH_VAULT_REPO and not GH_VAULT_TOKEN:
         VAULT_VERIFIED_PRIVATE = False
+        VAULT_LAST_STATUS = "MISSING_BOTH_ENV"
+        VAULT_LAST_ERROR = "Brak GH_VAULT_REPO i GH_VAULT_TOKEN w os.environ"
         return False
+    if not GH_VAULT_REPO:
+        VAULT_VERIFIED_PRIVATE = False
+        VAULT_LAST_STATUS = "MISSING_REPO_ENV"
+        VAULT_LAST_ERROR = "Brak GH_VAULT_REPO w os.environ"
+        return False
+    if not GH_VAULT_TOKEN:
+        VAULT_VERIFIED_PRIVATE = False
+        VAULT_LAST_STATUS = "MISSING_TOKEN_ENV"
+        VAULT_LAST_ERROR = "Brak GH_VAULT_TOKEN w os.environ"
+        return False
+
     url = f"https://api.github.com/repos/{GH_VAULT_REPO}"
     req = urllib.request.Request(
         url,
         headers={
             "Authorization": f"Bearer {GH_VAULT_TOKEN}",
             "Accept": "application/vnd.github+json",
-            "User-Agent": SERVICE_ID,
+            "User-Agent": f"{SERVICE_ID}/{BUILD_REV}",
         },
     )
-    try:
-        with urllib.request.urlopen(req, timeout=8) as r:
-            meta = json.loads(r.read().decode("utf-8"))
-        if meta.get("private") is True:
-            VAULT_VERIFIED_PRIVATE = True
-            sys.stdout.write(f"[VAULT] Zweryfikowano PRYWATNE repozytorium: {GH_VAULT_REPO}\n")
-        else:
-            VAULT_VERIFIED_PRIVATE = False
-            sys.stderr.write(
-                f"[SECURITY-BLOCK] Repozytorium {GH_VAULT_REPO} jest PUBLICZNE! Zapis PII/RODO ZABLOKOWANY.\n"
-            )
-    except Exception as exc:
-        VAULT_VERIFIED_PRIVATE = False
-        sys.stderr.write(f"[VAULT] Blad weryfikacji prywatnego skarbca: {exc}\n")
-    sys.stdout.flush()
-    return VAULT_VERIFIED_PRIVATE
+    last_err = ""
+    for attempt in range(1, retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r:
+                meta = json.loads(r.read().decode("utf-8"))
+            if meta.get("private") is True:
+                can_push = bool((meta.get("permissions") or {}).get("push", True))
+                if not can_push:
+                    VAULT_VERIFIED_PRIVATE = False
+                    VAULT_LAST_STATUS = "NO_WRITE_PERMISSION"
+                    VAULT_LAST_ERROR = "Token PAT nie ma uprawnienia Contents: Read and write"
+                    return False
+                VAULT_VERIFIED_PRIVATE = True
+                VAULT_LAST_STATUS = "VERIFIED_PRIVATE_OK"
+                VAULT_LAST_ERROR = ""
+                sys.stdout.write(f"[VAULT] Zweryfikowano PRYWATNE repozytorium: {GH_VAULT_REPO} (proba {attempt})\n")
+                sys.stdout.flush()
+                return True
+            else:
+                VAULT_VERIFIED_PRIVATE = False
+                VAULT_LAST_STATUS = "SECURITY_BLOCK_PUBLIC_REPO"
+                VAULT_LAST_ERROR = f"Repozytorium {GH_VAULT_REPO} jest PUBLICZNE"
+                sys.stderr.write(f"[SECURITY-BLOCK] {VAULT_LAST_ERROR}\n")
+                sys.stderr.flush()
+                return False
+        except urllib.error.HTTPError as exc:
+            body_snip = ""
+            try:
+                body_snip = exc.read().decode("utf-8", errors="replace")[:180]
+            except Exception:
+                pass
+            last_err = f"HTTP_{exc.code}: {body_snip}"
+            VAULT_LAST_STATUS = f"GITHUB_HTTP_{exc.code}"
+            if exc.code in (401, 403, 404):
+                break
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            VAULT_LAST_STATUS = f"NET_ERR_{type(exc).__name__}"
+        if attempt < retries:
+            time.sleep(1.5 * attempt)
+
+    VAULT_VERIFIED_PRIVATE = False
+    VAULT_LAST_ERROR = last_err
+    sys.stderr.write(f"[VAULT] Weryfikacja nieudana ({VAULT_LAST_STATUS}): {last_err}\n")
+    sys.stderr.flush()
+    return False
 
 
 def vault_put_json(rel_path: str, payload: Dict[str, Any], commit_msg: str) -> None:
@@ -256,12 +351,12 @@ def vault_put_json(rel_path: str, payload: Dict[str, Any], commit_msg: str) -> N
         headers={
             "Authorization": f"Bearer {GH_VAULT_TOKEN}",
             "Accept": "application/vnd.github+json",
-            "User-Agent": SERVICE_ID,
+            "User-Agent": f"{SERVICE_ID}/{BUILD_REV}",
             "Content-Type": "application/json",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=10):
+        with urllib.request.urlopen(req, timeout=12):
             sys.stdout.write(f"[VAULT-PUT] OK -> {rel_path}\n")
     except Exception as exc:
         sys.stderr.write(f"[VAULT-PUT] ERR ({rel_path}): {exc}\n")
@@ -274,7 +369,7 @@ def vault_list_and_rehydrate() -> None:
     headers = {
         "Authorization": f"Bearer {GH_VAULT_TOKEN}",
         "Accept": "application/vnd.github+json",
-        "User-Agent": SERVICE_ID,
+        "User-Agent": f"{SERVICE_ID}/{BUILD_REV}",
     }
     restored_leads = 0
     restored_ledger = 0
@@ -282,7 +377,7 @@ def vault_list_and_rehydrate() -> None:
     def fetch_dir(subpath: str) -> List[Dict[str, Any]]:
         url = f"https://api.github.com/repos/{GH_VAULT_REPO}/contents/{subpath}"
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as r:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=12) as r:
                 items = json.loads(r.read().decode("utf-8"))
             if not isinstance(items, list):
                 return []
@@ -291,7 +386,7 @@ def vault_list_and_rehydrate() -> None:
                 if item.get("type") == "file" and item.get("name", "").endswith(".json"):
                     dl = item.get("download_url")
                     if dl:
-                        with urllib.request.urlopen(urllib.request.Request(dl, headers=headers), timeout=10) as fr:
+                        with urllib.request.urlopen(urllib.request.Request(dl, headers=headers), timeout=12) as fr:
                             out.append(json.loads(fr.read().decode("utf-8")))
             return out
         except urllib.error.HTTPError as e:
@@ -396,7 +491,7 @@ def push_alert(title: str, message: str) -> None:
                 ALERT_WEBHOOK_URL,
                 data=json.dumps({"content": f"**{title}**\n{message}", "text": f"{title}: {message}"}).encode("utf-8"),
                 method="POST",
-                headers={"Content-Type": "application/json", "User-Agent": SERVICE_ID},
+                headers={"Content-Type": "application/json", "User-Agent": f"{SERVICE_ID}/{BUILD_REV}"},
             )
         with urllib.request.urlopen(req, timeout=6):
             pass
@@ -430,6 +525,7 @@ def get_risk_status() -> Dict[str, Any]:
     chain_ok, ledger_count, chain_status = verify_ledger_chain()
     return {
         "service": SERVICE_ID,
+        "build_rev": BUILD_REV,
         "day_utc": day_key,
         "api_spend_day_usd": round(day_api, 4),
         "api_cap_day_usd": MAX_DAILY_API_USD,
@@ -484,7 +580,9 @@ def get_funnel_stats() -> Dict[str, Any]:
     committed = int(leads_row["committed"])
     return {
         "service": SERVICE_ID,
+        "build_rev": BUILD_REV,
         "vault_private_active": VAULT_VERIFIED_PRIVATE,
+        "vault_status": VAULT_LAST_STATUS,
         "views": int(views),
         "checkout_clicks": int(checkout_clicks),
         "total_leads": total_leads,
@@ -502,8 +600,8 @@ def get_funnel_stats() -> Dict[str, Any]:
 
 
 def resolve_checkout_url(niche: Dict[str, Any]) -> Tuple[str, str]:
-    primary = os.environ.get(niche["checkout_primary_env"], "").strip()
-    backup = os.environ.get(niche["checkout_backup_env"], "").strip()
+    primary, _ = read_env_any([niche["checkout_primary_env"]])
+    backup, _ = read_env_any([niche["checkout_backup_env"]])
     if primary:
         return primary, "PRIMARY_MOR"
     if backup:
@@ -647,14 +745,9 @@ def verify_paddle_signature(raw_body: bytes, sig_header: str, tolerance_sec: int
     return hmac.compare_digest(expected, kv["h1"].strip().lower())
 
 
-def render_niche_page(
-    niche: Dict[str, Any],
-    utm: Dict[str, str],
-    flash_msg: str = "",
-) -> bytes:
-    checkout_url, checkout_mode = resolve_checkout_url(niche)
+def render_niche_page(niche: Dict[str, Any], utm: Dict[str, str], flash_msg: str = "") -> bytes:
+    checkout_url, _checkout_mode = resolve_checkout_url(niche)
     slug = html.escape(niche["slug"])
-    checkout_cta = ""
     if checkout_url:
         q_str = urllib.parse.urlencode({k: v for k, v in utm.items() if v})
         go_href = f"/go/{slug}" + (f"?{q_str}" if q_str else "")
@@ -780,7 +873,7 @@ class ClusterHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Exocortex-Service", SERVICE_ID)
+        self.send_header("X-Exocortex-Service", f"{SERVICE_ID}/{BUILD_REV}")
         self.send_header("X-Content-Type-Options", "nosniff")
         if extra_headers:
             for k, v in extra_headers.items():
@@ -796,7 +889,7 @@ class ClusterHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path in ("/", "/healthz", "/api/stats", "/api/risk-status") or parsed.path.startswith("/n/"):
             self.send_response(200)
-            self.send_header("X-Exocortex-Service", SERVICE_ID)
+            self.send_header("X-Exocortex-Service", f"{SERVICE_ID}/{BUILD_REV}")
             self.end_headers()
             return
         self.send_response(404)
@@ -808,7 +901,11 @@ class ClusterHandler(BaseHTTPRequestHandler):
         niches = load_niches()
 
         if parsed.path == "/healthz":
-            self._send(200, json.dumps({"status": "ok", "service": SERVICE_ID}).encode("utf-8"), "application/json")
+            self._send(
+                200,
+                json.dumps({"status": "ok", "service": SERVICE_ID, "build_rev": BUILD_REV}).encode("utf-8"),
+                "application/json",
+            )
             return
 
         if parsed.path == "/api/stats":
@@ -828,6 +925,8 @@ class ClusterHandler(BaseHTTPRequestHandler):
                 ledger = [dict(r) for r in conn.execute("SELECT * FROM revenue_ledger ORDER BY seq ASC")]
             payload = {
                 "service": SERVICE_ID,
+                "build_rev": BUILD_REV,
+                "vault_diag": get_vault_diag(),
                 "funnel": get_funnel_stats(),
                 "risk": get_risk_status(),
                 "leads": leads,
@@ -895,6 +994,14 @@ class ClusterHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(parsed.query)
 
+        if parsed.path == "/admin/reverify-vault":
+            if not self._is_admin(q):
+                self._send(403, b'{"error":"forbidden"}', "application/json")
+                return
+            vault_list_and_rehydrate()
+            self._send(200, json.dumps(get_vault_diag(), ensure_ascii=False).encode("utf-8"), "application/json")
+            return
+
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -905,7 +1012,6 @@ class ClusterHandler(BaseHTTPRequestHandler):
             return
         raw_bytes = self.rfile.read(length)
 
-        # --- WEBHOOKI PLATNICZE (KRYPTOGRAFICZNA WERYFIKACJA HMAC-SHA256) ---
         if parsed.path == "/webhooks/lemonsqueezy":
             if not verify_lemon_signature(raw_bytes, self.headers.get("X-Signature", "")):
                 self._send(401, b'{"error":"invalid_signature"}', "application/json")
@@ -959,7 +1065,6 @@ class ClusterHandler(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"ok": True, "recorded": created, "entry": rec}).encode("utf-8"), "application/json")
             return
 
-        # --- REJESTRACJA KOSZTOW API + CIRCUIT BREAKER (6A) ---
         if parsed.path == "/admin/record-api-cost":
             if not self._is_admin(q):
                 self._send(403, b'{"error":"forbidden"}', "application/json")
@@ -987,7 +1092,6 @@ class ClusterHandler(BaseHTTPRequestHandler):
             self._send(code, json.dumps(risk).encode("utf-8"), "application/json")
             return
 
-        # --- FORMULARZ WALIDACJI PER NISZA (/commit/<slug> lub /api/commit/<slug>) ---
         if parsed.path.startswith("/commit/") or parsed.path.startswith("/api/commit/"):
             ip = self._client_ip()
             if not check_rate_limit(ip):
@@ -1013,7 +1117,6 @@ class ClusterHandler(BaseHTTPRequestHandler):
                 self._send(400, b'{"error":"malformed_payload"}', "application/json")
                 return
 
-            # Honeypot anti-bot: jesli wypelniony -> ciche odrzucenie bez zapisu
             if str(data.get("company_website_url", "")).strip():
                 self._send(200, b'{"ok":true}', "application/json")
                 return
@@ -1118,7 +1221,7 @@ def main() -> None:
     init_db()
     vault_list_and_rehydrate()
     server = ReusableThreadingHTTPServer((HOST, PORT), ClusterHandler)
-    sys.stdout.write(f"[CLUSTER-V3] {SERVICE_ID} listening on http://{HOST}:{PORT}\n")
+    sys.stdout.write(f"[CLUSTER-{BUILD_REV}] {SERVICE_ID} listening on http://{HOST}:{PORT}\n")
     sys.stdout.flush()
     try:
         server.serve_forever()
